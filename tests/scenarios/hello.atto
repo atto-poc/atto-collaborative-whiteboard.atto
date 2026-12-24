@@ -9,7 +9,7 @@
 //
 // Syntax exercised: define struct/enum/class/actor, constructors, mut-self
 // receivers, pub static fnc, Option/Result with match-over, channels with
-// spawn/send/await, bounded capacity, Array<T>, rt fail, stdio.
+// spawn/send/await, bounded capacity, Array<T>, throw!, stdio.
 
 define enum ShapeKind as
   Rectangle
@@ -50,12 +50,12 @@ define class Op as
   ShapeKind shape_kind;
 
   constructor(OpKind kind, string id, Dot dot, int x, int y, ShapeKind shape_kind) {
-    self.kind = kind;
-    self.id = id;
-    self.dot = dot;
-    self.x = x;
-    self.y = y;
-    self.shape_kind = shape_kind;
+    set self.kind <- kind;
+    set self.id <- id;
+    set self.dot <- dot;
+    set self.x <- x;
+    set self.y <- y;
+    set self.shape_kind <- shape_kind;
   }
 
   pub static fnc create(string id, Dot at, int x, int y, ShapeKind k): Op {
@@ -85,26 +85,26 @@ define class Shape as
   mut Option<Dot> deletion;
 
   constructor(string id, ShapeKind k, int x, int y, Dot at) {
-    self.id = id;
-    self.kind = k;
-    self.x = x;
-    self.y = y;
-    self.origin = at;
-    self.position = at;
-    self.deletion = None;
+    set self.id <- id;
+    set self.kind <- k;
+    set self.x <- x;
+    set self.y <- y;
+    set self.origin <- at;
+    set self.position <- at;
+    set self.deletion <- None;
   }
 
   pub move(mut self Shape)(int nx, int ny, Dot at): bool {
     if dot_before(at, self.position); do
       return false; // stale move: a newer position already won
     fi
-    self.x = nx;
-    self.y = ny;
-    self.position = at;
-    match self.deletion over
+    set self.x <- nx;
+    set self.y <- ny;
+    set self.position <- at;
+    do match<void> self.deletion over
       on Some(d) -> {
         if dot_before(d, self.position); do
-          self.deletion = None; // delete older than this move: resurrect
+          set self.deletion <- None; // delete older than this move: resurrect
         fi
       }
       on None -> { }
@@ -116,17 +116,17 @@ define class Shape as
     if dot_before(at, self.position); do
       return false; // stale delete: the shape moved on since
     fi
-    match self.deletion over
+    do match<void> self.deletion over
       on None -> { self.deletion = Some(at); }
       on Some(d) -> {
-        if dot_before(d, at); do self.deletion = Some(at); fi
+        if dot_before(d, at); do set self.deletion <- Some(at); fi
       }
     end
     return true;
   }
 
   pub fnc visible(): bool {
-    match self.deletion over
+    do match<void> self.deletion over
       on None -> { return true; }
       on Some(d) -> { return dot_before(d, self.position); }
     end
@@ -159,8 +159,8 @@ define class OpLog as
     let int added = 0;
     while i < peer.size(); do
       self.record(peer.at(i));
-      added = added + 1;
-      i = i + 1;
+      set added <- added + 1;
+      set i <- i + 1;
     done
     return added;
   }
@@ -179,7 +179,7 @@ define class Whiteboard as
       if self.shapes.get(i).id eq id; do
         return Some(i);
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     return None;
   }
@@ -187,14 +187,14 @@ define class Whiteboard as
   pub apply(mut self Whiteboard)(Op op): bool {
     self.log.record(op);
     if op.kind eq OpKind.Create; do
-      match self.find_index(op.id) over
+      do match<void> self.find_index(op.id) over
         on Some(i) -> { return true; } // idempotent replay of a known id
         on None -> { }
       end
       self.shapes.add(new Shape(op.id, op.shape_kind, op.x, op.y, op.dot));
       return true;
     fi
-    match self.find_index(op.id) over
+    do match<void> self.find_index(op.id) over
       on Some(i) -> {
         // Class elements are reference-semantics: mutating s mutates the row.
         let mut Shape s = self.shapes.get(i);
@@ -216,9 +216,9 @@ define class Whiteboard as
     let int i = 0;
     while i < self.shapes.size; do
       if self.shapes.get(i).visible(); do
-        n = n + 1;
+        set n <- n + 1;
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     return n;
   }
@@ -230,9 +230,9 @@ define class Whiteboard as
     while i < self.shapes.size; do
       let mut Shape s = self.shapes.get(i);
       if s.visible(); do
-        sum = sum + (s.x + 1) * 31 + (s.y + 1);
+        set sum <- sum + (s.x + 1) * 31 + (s.y + 1);
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     return sum;
   }
@@ -248,7 +248,7 @@ define actor SyncActor as
     let int i = 0;
     while i < ops.size; do
       self.board.apply(ops.get(i));
-      i = i + 1;
+      set i <- i + 1;
     done
     reply_to.send(self.board.visible_count());
   }
@@ -256,7 +256,7 @@ end
 
 fnc check(bool condition, String scenario): void {
   if !condition; do
-    rt fail(scenario);
+    throw! new Error(scenario);
   fi
 }
 
@@ -281,7 +281,7 @@ fnc exercise(): void {
   let int i = 0;
   while i < east.log.size(); do
     west.apply(east.log.at(i));
-    i = i + 1;
+    set i <- i + 1;
   done
   check(west.visible_count() == 1 && east.visible_count() == 1, "converged visibility");
   check(west.checksum() == east.checksum(), "checksum convergence");
@@ -290,7 +290,7 @@ fnc exercise(): void {
   let int j = 0;
   while j < east.log.size(); do
     west.apply(east.log.at(j));
-    j = j + 1;
+    set j <- j + 1;
   done
   check(west.checksum() == east.checksum(), "replay is idempotent");
 

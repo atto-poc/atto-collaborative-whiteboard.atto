@@ -37,13 +37,13 @@ define class FOp as
   FixtureKind kind;
 
   constructor(bool is_create, bool is_delete, string id, FDot at, int x, int y, FixtureKind kind) {
-    self.is_create = is_create;
-    self.is_delete = is_delete;
-    self.id = id;
-    self.at = at;
-    self.x = x;
-    self.y = y;
-    self.kind = kind;
+    set self.is_create <- is_create;
+    set self.is_delete <- is_delete;
+    set self.id <- id;
+    set self.at <- at;
+    set self.x <- x;
+    set self.y <- y;
+    set self.kind <- kind;
   }
 end
 
@@ -56,16 +56,16 @@ define class FShape as
   mut Option<FDot> deletion;
 
   constructor(string id, FixtureKind k, int x, int y, FDot at) {
-    self.id = id;
-    self.kind = k;
-    self.x = x;
-    self.y = y;
-    self.position = at;
-    self.deletion = None;
+    set self.id <- id;
+    set self.kind <- k;
+    set self.x <- x;
+    set self.y <- y;
+    set self.position <- at;
+    set self.deletion <- None;
   }
 
   pub fnc visible(): bool {
-    match self.deletion over
+    do match<void> self.deletion over
       on None -> { return true; }
       on Some(d) -> { return fdot_before(d, self.position); }
     end
@@ -83,7 +83,7 @@ define class FBoard as
       if self.shapes.get(i).id eq id; do
         return Some(i);
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     return None;
   }
@@ -97,34 +97,34 @@ define class FBoard as
   // this so replaying an existing log does not duplicate its entries.
   pub fold(mut self FBoard)(FOp op): void {
     if op.is_create; do
-      match self.index_of(op.id) over
+      do match<void> self.index_of(op.id) over
         on Some(i) -> { return; }
         on None -> { }
       end
       self.shapes.add(new FShape(op.id, op.kind, op.x, op.y, op.at));
       return;
     fi
-    match self.index_of(op.id) over
+    do match<void> self.index_of(op.id) over
       on Some(i) -> {
         let mut FShape s = self.shapes.get(i);
         if op.is_delete; do
           if fdot_before(op.at, s.position); do return; fi
-          match s.deletion over
+          do match<void> s.deletion over
             on None -> { s.deletion = Some(op.at); }
             on Some(d) -> {
-              if fdot_before(d, op.at); do s.deletion = Some(op.at); fi
+              if fdot_before(d, op.at); do set s.deletion <- Some(op.at); fi
             }
           end
           return;
         fi
         // move
         if fdot_before(op.at, s.position); do return; fi
-        s.x = op.x;
-        s.y = op.y;
-        s.position = op.at;
-        match s.deletion over
+        set s.x <- op.x;
+        set s.y <- op.y;
+        set s.position <- op.at;
+        do match<void> s.deletion over
           on Some(d) -> {
-            if fdot_before(d, s.position); do s.deletion = None; fi
+            if fdot_before(d, s.position); do set s.deletion <- None; fi
           }
           on None -> { }
         end
@@ -139,9 +139,9 @@ define class FBoard as
     let int i = 0;
     while i < self.shapes.size; do
       if self.shapes.get(i).visible(); do
-        n = n + 1;
+        set n <- n + 1;
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     return n;
   }
@@ -152,9 +152,9 @@ define class FBoard as
     while i < self.shapes.size; do
       let mut FShape s = self.shapes.get(i);
       if s.visible(); do
-        sum = sum + (s.x + 1) * 17 + (s.y + 1);
+        set sum <- sum + (s.x + 1) * 17 + (s.y + 1);
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     return sum;
   }
@@ -169,26 +169,26 @@ define class FBoard as
         if self.log.get(j).id eq peer.log.get(i).id
            && self.log.get(j).at.replica == peer.log.get(i).at.replica
            && self.log.get(j).at.seq == peer.log.get(i).at.seq; do
-          seen = true;
+          set seen <- true;
         fi
-        j = j + 1;
+        set j <- j + 1;
       done
       if !seen; do
         self.log.add(peer.log.get(i));
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     let int k = 0;
     while k < self.log.size; do
       self.fold(self.log.get(k));
-      k = k + 1;
+      set k <- k + 1;
     done
   }
 end
 
 fnc check(bool condition, String scenario): void {
   if !condition; do
-    rt fail(scenario);
+    throw! new Error(scenario);
   fi
 }
 
