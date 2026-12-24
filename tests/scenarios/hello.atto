@@ -1,3 +1,324 @@
-fnc main(): void {
+// Atto PoC: collaborative whiteboard — design fixture, verified-example dialect.
+//
+// A shared whiteboard document: stable shape ids, versioned field updates,
+// tombstones, and an oplog as the unit of sync. Conflict policy, in one line:
+// every write carries a dot (replica, seq); dots compare lexicographically;
+// a shape is visible iff its deletion dot is absent or older than its
+// position dot, so any two replicas that exchange the same causal history
+// converge — and a move newer than a delete resurrects the shape.
+//
+// Syntax exercised: define struct/enum/class/actor, constructors, mut-self
+// receivers, pub static fnc, Option/Result with match-over, channels with
+// spawn/send/await, bounded capacity, Array<T>, rt fail, stdio.
+
+define enum ShapeKind as
+  Rectangle
+  Ellipse
+  Stroke
+end
+
+// A dot is a causal timestamp: (replica id, per-replica sequence number).
+define struct Dot as
+  int replica;
+  int seq;
+end
+
+fnc dot_before(Dot a, Dot b): bool {
+  if a.replica < b.replica; do return true; fi
+  if a.replica > b.replica; do return false; fi
+  return a.seq < b.seq;
+}
+
+fnc dot(int replica, int seq): Dot {
+  return Dot{ replica: replica, seq: seq };
+}
+
+define enum OpKind as
+  Create
+  Move
+  Delete
+end
+
+// An Op is the exchange unit of sync: everything a replica ever did to a
+// shape, replayable onto any peer. Factories keep call sites terse.
+define class Op as
+  OpKind kind;
+  string id;
+  Dot dot;
+  int x;
+  int y;
+  ShapeKind shape_kind;
+
+  constructor(OpKind kind, string id, Dot dot, int x, int y, ShapeKind shape_kind) {
+    self.kind = kind;
+    self.id = id;
+    self.dot = dot;
+    self.x = x;
+    self.y = y;
+    self.shape_kind = shape_kind;
+  }
+
+  pub static fnc create(string id, Dot at, int x, int y, ShapeKind k): Op {
+    return new Op(OpKind.Create, id, at, x, y, k);
+  }
+
+  pub static fnc move(string id, Dot at, int x, int y): Op {
+    return new Op(OpKind.Move, id, at, x, y, ShapeKind.Rectangle);
+  }
+
+  pub static fnc delete(string id, Dot at): Op {
+    return new Op(OpKind.Delete, id, at, 0, 0, ShapeKind.Rectangle);
+  }
+end
+
+// A shape is a last-writer-wins register per field: position (x, y) carries
+// the dot of its newest write; deletion carries the dot of the newest delete
+// (None = never deleted). Stale writes lose; newer deletes tombstone; a move
+// whose dot is newer than the deletion dot resurrects.
+define class Shape as
+  string id;
+  ShapeKind kind;
+  mut int x = 0;
+  mut int y = 0;
+  Dot origin;
+  mut Dot position;
+  mut Option<Dot> deletion;
+
+  constructor(string id, ShapeKind k, int x, int y, Dot at) {
+    self.id = id;
+    self.kind = k;
+    self.x = x;
+    self.y = y;
+    self.origin = at;
+    self.position = at;
+    self.deletion = None;
+  }
+
+  pub move(mut self Shape)(int nx, int ny, Dot at): bool {
+    if dot_before(at, self.position); do
+      return false; // stale move: a newer position already won
+    fi
+    self.x = nx;
+    self.y = ny;
+    self.position = at;
+    match self.deletion over
+      on Some(d) -> {
+        if dot_before(d, self.position); do
+          self.deletion = None; // delete older than this move: resurrect
+        fi
+      }
+      on None -> { }
+    end
+    return true;
+  }
+
+  pub delete(mut self Shape)(Dot at): bool {
+    if dot_before(at, self.position); do
+      return false; // stale delete: the shape moved on since
+    fi
+    match self.deletion over
+      on None -> { self.deletion = Some(at); }
+      on Some(d) -> {
+        if dot_before(d, at); do self.deletion = Some(at); fi
+      }
+    end
+    return true;
+  }
+
+  pub fnc visible(): bool {
+    match self.deletion over
+      on None -> { return true; }
+      on Some(d) -> { return dot_before(d, self.position); }
+    end
+    return false;
+  }
+end
+
+// Append-only log of every op this replica observed. The log is what peers
+// exchange; applying a peer's log is idempotent and order-independent once
+// the causal prefix is shared.
+define class OpLog as
+  let mut Array<Op> entries = new Array<Op>();
+
+  pub record(mut self OpLog)(Op op): void {
+    self.entries.add(op);
+  }
+
+  pub fnc size(): int {
+    return self.entries.size;
+  }
+
+  pub fnc at(int i): Op {
+    return self.entries.get(i);
+  }
+
+  // Append the peer's ops after `known`; both logs share the applied prefix,
+  // so the count is the causal frontier. Returns how many ops were added.
+  pub exchange(mut self OpLog)(mut OpLog peer, int known): int {
+    let int i = known;
+    let int added = 0;
+    while i < peer.size(); do
+      self.record(peer.at(i));
+      added = added + 1;
+      i = i + 1;
+    done
+    return added;
+  }
+end
+
+// The document: shapes keyed by stable id, plus the log that produced them.
+// apply() records first, then folds the op into the shape table, so replaying
+// the whole log reproduces the document on any replica.
+define class Whiteboard as
+  let mut Array<Shape> shapes = new Array<Shape>();
+  let mut OpLog log = new OpLog();
+
+  pub fnc find_index(string id) -> Option<int> {
+    let int i = 0;
+    while i < self.shapes.size; do
+      if self.shapes.get(i).id eq id; do
+        return Some(i);
+      fi
+      i = i + 1;
+    done
+    return None;
+  }
+
+  pub apply(mut self Whiteboard)(Op op): bool {
+    self.log.record(op);
+    if op.kind eq OpKind.Create; do
+      match self.find_index(op.id) over
+        on Some(i) -> { return true; } // idempotent replay of a known id
+        on None -> { }
+      end
+      self.shapes.add(new Shape(op.id, op.shape_kind, op.x, op.y, op.dot));
+      return true;
+    fi
+    match self.find_index(op.id) over
+      on Some(i) -> {
+        // Class elements are reference-semantics: mutating s mutates the row.
+        let mut Shape s = self.shapes.get(i);
+        if op.kind eq OpKind.Move; do
+          return s.move(op.x, op.y, op.dot);
+        fi
+        if op.kind eq OpKind.Delete; do
+          return s.delete(op.dot);
+        fi
+        return false;
+      }
+      on None -> { return false; } // create not yet synced: op waits, replays later
+    end
+    return false;
+  }
+
+  pub fnc visible_count(): int {
+    let int n = 0;
+    let int i = 0;
+    while i < self.shapes.size; do
+      if self.shapes.get(i).visible(); do
+        n = n + 1;
+      fi
+      i = i + 1;
+    done
+    return n;
+  }
+
+  // Order-independent convergence probe: sum over visible shapes.
+  pub fnc checksum(): int {
+    let int sum = 0;
+    let int i = 0;
+    while i < self.shapes.size; do
+      let mut Shape s = self.shapes.get(i);
+      if s.visible(); do
+        sum = sum + (s.x + 1) * 31 + (s.y + 1);
+      fi
+      i = i + 1;
+    done
+    return sum;
+  }
+end
+
+// Sync server: owns a Whiteboard, applies batches of ops off the main task,
+// and answers with the visible count. Mirrors the supervisor-mailbox pattern.
+define actor SyncActor as
+  let board = new Whiteboard();
+
+  receive(ActorMail<(Array<Op>, Channel<int>)> mail): void {
+    val (ops, reply_to) = mail.value;
+    let int i = 0;
+    while i < ops.size; do
+      self.board.apply(ops.get(i));
+      i = i + 1;
+    done
+    reply_to.send(self.board.visible_count());
+  }
+end
+
+fnc check(bool condition, String scenario): void {
+  if !condition; do
+    rt fail(scenario);
+  fi
+}
+
+fnc exercise(): void {
+  let mut Whiteboard east = new Whiteboard();
+  let mut Whiteboard west = new Whiteboard();
+
+  // East goes offline and acts: create, move, delete, create again.
+  check(east.apply(Op.create("r1", dot(0, 1), 0, 0, ShapeKind.Rectangle)), "east create r1");
+  check(east.apply(Op.move("r1", dot(0, 2), 5, 5)), "east move r1");
+  check(east.apply(Op.delete("r1", dot(0, 3))), "east delete r1");
+  check(east.apply(Op.create("e1", dot(0, 4), 10, 10, ShapeKind.Ellipse)), "east create e1");
+
+  // West acts independently while disconnected.
+  check(west.apply(Op.create("r2", dot(1, 1), 0, 0, ShapeKind.Rectangle)), "west create r2");
+  check(west.apply(Op.move("r2", dot(1, 2), 2, 2)), "west move r2");
+  check(west.apply(Op.delete("r2", dot(1, 3))), "west delete r2");
+
+  // Reconnect: exchange logs, then replay each side's log onto the other.
+  check(east.log.exchange(west.log, 0) == 3, "east receives west ops");
+  check(west.log.exchange(east.log, 0) == 4, "west receives east ops");
+  let int i = 0;
+  while i < east.log.size(); do
+    west.apply(east.log.at(i));
+    i = i + 1;
+  done
+  check(west.visible_count() == 1 && east.visible_count() == 1, "converged visibility");
+  check(west.checksum() == east.checksum(), "checksum convergence");
+
+  // Idempotence: replaying the whole log changes nothing.
+  let int j = 0;
+  while j < east.log.size(); do
+    west.apply(east.log.at(j));
+    j = j + 1;
+  done
+  check(west.checksum() == east.checksum(), "replay is idempotent");
+
+  // Stale write rejection: a move older than the winning position loses.
+  check(!west.apply(Op.move("r1", dot(0, 1), 99, 99)), "stale move rejected");
+  check(west.checksum() == east.checksum(), "stale move changes nothing");
+
+  // Resurrection: a move newer than the delete makes the shape visible.
+  check(west.apply(Op.move("r1", dot(0, 5), 7, 7)), "resurrecting move");
+  check(west.visible_count() == 2, "resurrected shape is visible");
+
+  // A delete older than that move no longer wins.
+  check(!west.apply(Op.delete("r1", dot(0, 4))), "stale delete rejected");
+  check(west.visible_count() == 2, "stale delete changes nothing");
+}
+
+pub suspends fnc main(): void {
+  exercise();
+
+  // The sync actor applies batches and answers with the visible count.
+  let sync = spawn SyncActor();
+  let replies = channel<int>(capacity: 4);
+  sync.send(([Op.create("s1", dot(2, 1), 2, 2, ShapeKind.Stroke)], replies));
+  val first = await replies.receive();
+  check(first == 1, "actor first batch");
+  sync.send(([Op.create("s2", dot(2, 2), 3, 3, ShapeKind.Ellipse), Op.delete("s1", dot(2, 3))], replies));
+  val second = await replies.receive();
+  check(second == 1, "actor second batch");
+
   stdio.stdout.println("PASS hello");
 }
