@@ -1,0 +1,236 @@
+// whiteboard_fixture.atto — two-replica convergence fixture for the harness.
+//
+// Walks the README acceptance scenario: two clients act offline (create,
+// move, delete), reconnect by exchanging oplogs, and the merged document
+// must converge — same visible count, same checksum — on both replicas.
+// Tombstones dominate stale writes; a newer move resurrects a deleted shape.
+// Self-contained by design: the compiler lags, so this file re-implements
+// the model inline instead of importing it.
+
+define enum FixtureKind as
+  Rect
+  Circle
+end
+
+define struct FDot as
+  int replica;
+  int seq;
+end
+
+fnc fdot(int replica, int seq): FDot {
+  return FDot{ replica: replica, seq: seq };
+}
+
+fnc fdot_before(FDot a, FDot b): bool {
+  if a.replica < b.replica; do return true; fi
+  if a.replica > b.replica; do return false; fi
+  return a.seq < b.seq;
+}
+
+define class FOp as
+  bool is_create;
+  bool is_delete;
+  string id;
+  FDot at;
+  int x;
+  int y;
+  FixtureKind kind;
+
+  constructor(bool is_create, bool is_delete, string id, FDot at, int x, int y, FixtureKind kind) {
+    set self.is_create <- is_create;
+    set self.is_delete <- is_delete;
+    set self.id <- id;
+    set self.at <- at;
+    set self.x <- x;
+    set self.y <- y;
+    set self.kind <- kind;
+  }
+end
+
+define class FShape as
+  string id;
+  FixtureKind kind;
+  mut int x = 0;
+  mut int y = 0;
+  mut FDot position;
+  mut Option<FDot> deletion;
+
+  constructor(string id, FixtureKind k, int x, int y, FDot at) {
+    set self.id <- id;
+    set self.kind <- k;
+    set self.x <- x;
+    set self.y <- y;
+    set self.position <- at;
+    set self.deletion <- None;
+  }
+
+  pub fnc visible(): bool {
+    do match<void> self.deletion over
+      on None -> { return true; }
+      on Some(d) -> { return fdot_before(d, self.position); }
+    end
+    return false;
+  }
+end
+
+define class FBoard as
+  let mut Array<FShape> shapes = new Array<FShape>();
+  let mut Array<FOp> log = new Array<FOp>();
+
+  pub fnc index_of(string id) -> Option<int> {
+    let int i = 0;
+    while i < self.shapes.size; do
+      if self.shapes.get(i).id eq id; do
+        return Some(i);
+      fi
+      set i <- i + 1;
+    done
+    return None;
+  }
+
+  pub apply(mut self FBoard)(FOp op): void {
+    self.log.add(op);
+    self.fold(op);
+  }
+
+  // Fold one op into the shape table without touching the log; merge uses
+  // this so replaying an existing log does not duplicate its entries.
+  pub fold(mut self FBoard)(FOp op): void {
+    if op.is_create; do
+      do match<void> self.index_of(op.id) over
+        on Some(i) -> { return; }
+        on None -> { }
+      end
+      self.shapes.add(new FShape(op.id, op.kind, op.x, op.y, op.at));
+      return;
+    fi
+    do match<void> self.index_of(op.id) over
+      on Some(i) -> {
+        let mut FShape s = self.shapes.get(i);
+        if op.is_delete; do
+          if fdot_before(op.at, s.position); do return; fi
+          do match<void> s.deletion over
+            on None -> { s.deletion = Some(op.at); }
+            on Some(d) -> {
+              if fdot_before(d, op.at); do set s.deletion <- Some(op.at); fi
+            }
+          end
+          return;
+        fi
+        // move
+        if fdot_before(op.at, s.position); do return; fi
+        set s.x <- op.x;
+        set s.y <- op.y;
+        set s.position <- op.at;
+        do match<void> s.deletion over
+          on Some(d) -> {
+            if fdot_before(d, s.position); do set s.deletion <- None; fi
+          }
+          on None -> { }
+        end
+        return;
+      }
+      on None -> { } // create not seen yet; a later exchange replays it
+    end
+  }
+
+  pub fnc visible_count(): int {
+    let int n = 0;
+    let int i = 0;
+    while i < self.shapes.size; do
+      if self.shapes.get(i).visible(); do
+        set n <- n + 1;
+      fi
+      set i <- i + 1;
+    done
+    return n;
+  }
+
+  pub fnc checksum(): int {
+    let int sum = 0;
+    let int i = 0;
+    while i < self.shapes.size; do
+      let mut FShape s = self.shapes.get(i);
+      if s.visible(); do
+        set sum <- sum + (s.x + 1) * 17 + (s.y + 1);
+      fi
+      set i <- i + 1;
+    done
+    return sum;
+  }
+
+  // Exchange: append every peer op, then replay the merged log locally.
+  pub merge(mut self FBoard)(mut FBoard peer): void {
+    let int i = 0;
+    while i < peer.log.size; do
+      let int j = 0;
+      let bool seen = false;
+      while j < self.log.size; do
+        if self.log.get(j).id eq peer.log.get(i).id
+           && self.log.get(j).at.replica == peer.log.get(i).at.replica
+           && self.log.get(j).at.seq == peer.log.get(i).at.seq; do
+          set seen <- true;
+        fi
+        set j <- j + 1;
+      done
+      if !seen; do
+        self.log.add(peer.log.get(i));
+      fi
+      set i <- i + 1;
+    done
+    let int k = 0;
+    while k < self.log.size; do
+      self.fold(self.log.get(k));
+      set k <- k + 1;
+    done
+  }
+end
+
+fnc check(bool condition, String scenario): void {
+  if !condition; do
+    throw! new Error(scenario);
+  fi
+}
+
+fnc main(): void {
+  let mut FBoard alice = new FBoard();
+  let mut FBoard bob = new FBoard();
+
+  // Alice offline: create a rect, move it, delete it, create a circle.
+  alice.apply(FOp(true, false, "a1", fdot(0, 1), 1, 1, FixtureKind.Rect));
+  alice.apply(FOp(false, false, "a1", fdot(0, 2), 4, 6));
+  alice.apply(FOp(false, true, "a1", fdot(0, 3), 0, 0));
+  alice.apply(FOp(true, false, "a2", fdot(0, 4), 9, 9, FixtureKind.Circle));
+  check(alice.visible_count() == 1, "alice offline visibility");
+
+  // Bob offline: create his own rect, move it, delete it.
+  bob.apply(FOp(true, false, "b1", fdot(1, 1), 0, 0, FixtureKind.Rect));
+  bob.apply(FOp(false, false, "b1", fdot(1, 2), 2, 3));
+  bob.apply(FOp(false, true, "b1", fdot(1, 3), 0, 0));
+  check(bob.visible_count() == 0, "bob offline visibility");
+
+  // Reconnect and exchange.
+  alice.merge(bob);
+  bob.merge(alice);
+
+  // Convergence: same visible set, same checksum, on both replicas.
+  check(alice.visible_count() == 1 && bob.visible_count() == 1, "converged visibility");
+  check(alice.checksum() == bob.checksum(), "converged checksum");
+  check(bob.visible_count() == 1, "alice's circle survives on bob");
+
+  // Tombstone dominance: a stale update to a deleted shape is rejected.
+  bob.apply(FOp(false, false, "a1", fdot(0, 2), 100, 100));
+  check(bob.checksum() == alice.checksum(), "stale update rejected");
+
+  // Resurrection: a move newer than the delete wins over the tombstone.
+  alice.apply(FOp(false, false, "a1", fdot(0, 5), 8, 8));
+  check(alice.visible_count() == 2, "resurrection makes shape visible");
+  bob.merge(alice);
+  check(bob.visible_count() == 2 && bob.checksum() == alice.checksum(), "resurrection converges");
+
+  // Duplicate exchange changes nothing (idempotence).
+  alice.merge(bob);
+  check(alice.checksum() == bob.checksum(), "duplicate exchange is idempotent");
+
+  stdio.stdout.println("PASS whiteboard-fixture");
+}
