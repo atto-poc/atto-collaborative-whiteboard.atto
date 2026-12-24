@@ -8,11 +8,11 @@ define class Replica as
   mut Array<int> stamps = [];
 
   pub fnc apply(int shape, int x, int y, int stamp): void {
-    if shape >= self.xs.size then
+    if shape >= self.xs.size do
       self.xs.push(x);
       self.ys.push(y);
       self.stamps.push(stamp);
-    else if stamp > self.stamps.get(shape) then
+    elif stamp > self.stamps.get(shape) do
       self.xs.set(shape, x);
       self.ys.set(shape, y);
       self.stamps.set(shape, stamp);
@@ -22,7 +22,7 @@ define class Replica as
 end
 
 fnc check(bool ok, string scenario): void {
-  if !ok then trap! scenario; fi
+  if !ok do throw! new Error(scenario); fi
 }
 
 fnc exercise(): void {
