@@ -11,7 +11,7 @@ define class Replica as
   mut Array<int> deleted = [];
 
   constructor(int id) {
-    self.replica_id = id;
+    set self.replica_id <- id;
   }
 
   pub fnc apply(int shape, int x, int y, int stamp): void {
@@ -57,8 +57,8 @@ define class Replica as
     let int n = 0;
     let int i = 0;
     while i < self.deleted.size do
-      if self.deleted.get(i) == 0 do n = n + 1; fi
-      i = i + 1;
+      if self.deleted.get(i) == 0 do set n <- n + 1; fi
+      set i <- i + 1;
     done
     return n;
   }
