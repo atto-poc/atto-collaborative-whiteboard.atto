@@ -1,23 +1,66 @@
-// Modernized to AttoLang canonical grammar (atto-spec 2026-12-22) + playground idioms.
-// Target: eventually compile+run; not yet compiler-verified.
-// Two replicas apply the same operation log in different orders and converge:
-// shape positions are last-writer-wins by (lamport, replica) stamp.
+// Collaborative whiteboard: last-writer-wins by (lamport, replica) stamp.
+// Two replicas apply the same operation log in different orders and converge.
+// Concurrent writes at the same lamport are broken by the higher replica id;
+// a delete is a tombstone that older moves cannot resurrect.
 define class Replica as
+  mut int replica_id = 0;
   mut Array<int> xs = [];
   mut Array<int> ys = [];
   mut Array<int> stamps = [];
+  mut Array<int> owners = [];
+  mut Array<int> deleted = [];
+
+  constructor(int id) {
+    self.replica_id = id;
+  }
 
   pub fnc apply(int shape, int x, int y, int stamp): void {
     if shape >= self.xs.size do
       self.xs.push(x);
       self.ys.push(y);
       self.stamps.push(stamp);
-    elif stamp > self.stamps.get(shape) do
+      self.owners.push(self.replica_id);
+      self.deleted.push(0);
+    elif stamp > self.stamps.get(shape) ||
+      (stamp == self.stamps.get(shape) && self.replica_id > self.owners.get(shape)) do
       self.xs.set(shape, x);
       self.ys.set(shape, y);
       self.stamps.set(shape, stamp);
+      self.owners.set(shape, self.replica_id);
+      self.deleted.set(shape, 0);
     fi
     return;
+  }
+
+  pub fnc remove(int shape, int stamp): void {
+    if shape >= self.xs.size do
+      self.xs.push(0);
+      self.ys.push(0);
+      self.stamps.push(stamp);
+      self.owners.push(self.replica_id);
+      self.deleted.push(1);
+    elif stamp > self.stamps.get(shape) ||
+      (stamp == self.stamps.get(shape) && self.replica_id > self.owners.get(shape)) do
+      self.stamps.set(shape, stamp);
+      self.owners.set(shape, self.replica_id);
+      self.deleted.set(shape, 1);
+    fi
+    return;
+  }
+
+  pub fnc is_deleted(int shape): bool {
+    if shape >= self.deleted.size do return true; fi
+    return self.deleted.get(shape) == 1;
+  }
+
+  pub fnc visible_count(): int {
+    let int n = 0;
+    let int i = 0;
+    while i < self.deleted.size do
+      if self.deleted.get(i) == 0 do n = n + 1; fi
+      i = i + 1;
+    done
+    return n;
   }
 end
 
@@ -26,14 +69,34 @@ fnc check(bool ok, string scenario): void {
 }
 
 fnc exercise(): void {
-  let Replica a = new Replica();
-  let Replica b = new Replica();
-  a.apply(0, 10, 20, 1);
-  a.apply(0, 30, 40, 3);
-  b.apply(0, 30, 40, 3);
-  b.apply(0, 10, 20, 1);
-  check(a.xs.get(0) == 30 && b.xs.get(0) == 30, "replicas converge on x");
-  check(a.ys.get(0) == 40 && b.ys.get(0) == 40, "replicas converge on y");
+  let Replica a = new Replica(1);
+  let Replica b = new Replica(2);
+  // Same lamport, different positions: higher replica id wins on both.
+  a.apply(0, 10, 20, 5);
+  b.apply(0, 30, 40, 5);
+  a.apply(0, 30, 40, 5);
+  b.apply(0, 10, 20, 5);
+  check(a.xs.get(0) == 30 && b.xs.get(0) == 30, "concurrent writes converge by replica tie-break");
+  check(a.ys.get(0) == 40 && b.ys.get(0) == 40, "concurrent writes converge on y");
+  // A newer lamport wins regardless of replica.
+  a.apply(0, 99, 88, 6);
+  b.apply(0, 99, 88, 6);
+  check(a.xs.get(0) == 99 && b.xs.get(0) == 99, "newer lamport wins");
+  // Stale writes are ignored.
+  a.apply(0, 1, 1, 3);
+  check(a.xs.get(0) == 99, "stale write ignored");
+  // Delete tombstone: older moves cannot resurrect, newer move can.
+  b.remove(0, 7);
+  a.remove(0, 7);
+  check(a.is_deleted(0) && b.is_deleted(0), "delete converges");
+  check(a.visible_count() == 0, "deleted shape not visible");
+  a.apply(0, 5, 5, 6);
+  check(a.is_deleted(0), "older move cannot resurrect deleted shape");
+  a.apply(0, 5, 5, 8);
+  check(!a.is_deleted(0) && a.xs.get(0) == 5, "newer move resurrects");
+  // Independent shapes do not interfere.
+  a.apply(1, 7, 7, 1);
+  check(a.visible_count() == 2, "second shape visible");
 }
 
 pub fnc main(): void {
